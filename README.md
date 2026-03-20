@@ -326,6 +326,116 @@ Active provider: openrouter
 
 ---
 
+## FAQ
+
+### Do I need all three API keys to run this?
+
+**No.** You need at least one. The router auto-detects which keys are set and registers only those providers. If you only have an OpenRouter key, it runs with OpenRouter alone. The provider-switching demo (Example 2) will simply iterate over whichever providers are available.
+
+### Do I need to set up separate agents for Lyzr?
+
+**It depends on your use case.** For this demo, no — it uses the Lyzr **generic agent** (`69b1758e6e714dcb9ffe0975`) that comes with every Lyzr account. In PriceOS production, we deploy **four specialized agents** (competitor_scanner, event_detector, seasonality_analyzer, insight_agent) via `agents/deploy.py`. Each agent has a tailored system prompt and is optimized for its task. You can pass a custom `agent_id` when creating the backend:
+
+```python
+LyzrBackend(api_key="sk-...", agent_id="your_custom_agent_id")
+```
+
+### How is this different from just calling APIs directly?
+
+The router gives you a **unified interface** across all three providers. Your application code calls `router.complete(prompt)` and doesn't know or care whether it's hitting OpenRouter, Gemini, or Lyzr. This lets you:
+
+- Switch providers without changing any calling code
+- A/B test responses across providers
+- Fall back to another provider if one is down
+- Compare cost/quality/speed side by side
+
+### Can I use OpenRouter to access Gemini models?
+
+**Yes.** OpenRouter supports Gemini models (e.g., `google/gemini-2.0-flash`). The separate `GeminiBackend` exists for when you want to hit Google's API directly — for example, to use Gemini-specific features like native JSON mode (`responseMimeType`) or to avoid the OpenRouter middleman for latency-sensitive calls.
+
+### Why three providers instead of just one?
+
+Each provider has different strengths:
+
+| Scenario | Best provider | Why |
+|----------|--------------|-----|
+| Need model variety (Claude, GPT, Llama) | **OpenRouter** | 200+ models, one API key |
+| Cost-sensitive, high-volume inference | **Gemini** | Generous free tier, fast |
+| Specialized domain agents with baked-in prompts | **Lyzr** | Agent Studio, no prompt management |
+| Want to A/B test across models | **OpenRouter** | Switch models in one param |
+| Compliance requires a specific provider | **Gemini / direct** | No aggregator in the middle |
+
+### Does Lyzr support model overrides like OpenRouter?
+
+**No.** Lyzr agents have the model baked in at deployment time (configured in Lyzr Studio). When you call a Lyzr agent, it uses whatever model was set during agent creation. To change the model, you redeploy the agent. This is by design — Lyzr agents are tuned as a unit (system prompt + model + parameters).
+
+### Can I add a fourth provider?
+
+Yes. Implement the `AIBackend` abstract class with `complete()` and `chat()` methods, then register it:
+
+```python
+class MyCustomBackend(AIBackend):
+    name = "MyProvider"
+
+    async def complete(self, prompt, **kwargs):
+        # Your API call here
+        ...
+
+    async def chat(self, messages, **kwargs):
+        # Your API call here
+        ...
+
+router.register(Provider("my_provider"), MyCustomBackend())
+```
+
+### What's the `response_format="json"` parameter?
+
+It tells the provider you want structured JSON back. How it works differs per provider:
+
+- **OpenRouter**: Sends `"response_format": {"type": "json_object"}` (OpenAI-compatible)
+- **Gemini**: Sets `"responseMimeType": "application/json"` in `generationConfig`
+- **Lyzr**: Not directly supported — JSON output depends on the agent's system prompt
+
+The demo includes fence-stripping logic (removes ` ```json ` wrappers) since some models wrap JSON in markdown code blocks.
+
+### Is this async-only?
+
+Yes, all backends use `httpx.AsyncClient` and Python's `asyncio`. This matches PriceOS production where agents run as async FastAPI endpoints. If you need sync usage:
+
+```python
+import asyncio
+result = asyncio.run(router.complete("your prompt"))
+```
+
+### How does PriceOS decide which provider to use in production?
+
+The provider is configured **per organization** in the database:
+
+```
+organizations.settings (JSONB) → {
+  "aiGateway": "openrouter" | "lyzr",
+  "openrouterApiKey": "sk-or-...",
+  "lyzrApiKey": "sk-...",
+  "defaultModel": "anthropic/claude-sonnet-4"
+}
+```
+
+The factory function reads this config and returns the right backend. Property managers can switch providers from the Settings page without any code changes.
+
+### What happens if a provider API call fails?
+
+In this demo, errors propagate as `httpx.HTTPStatusError` exceptions. In PriceOS production, the backends have:
+
+- **Retry with repair prompts** — if JSON validation fails, the response is sent back to the model with the error message and schema, asking it to fix the output (see `pydantic_backend.py` lines 46-57)
+- **Structured output fallback** — if a model doesn't support `json_schema` format, it falls back to `json_object` (see `pydantic_backend.py` lines 37-40)
+- **Timeout handling** — 60s for OpenRouter/Gemini, 120s for Lyzr (agent inference is slower)
+
+### What Python version do I need?
+
+**Python 3.10+** — the code uses `match` statements (`X | Y` union types) and walrus operators (`:=`).
+
+---
+
 ## License
 
 MIT
